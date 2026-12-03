@@ -260,11 +260,17 @@ bool Usecode_internal::call_function(int funcid, int eventid, Game_object* calle
 		oldstack++;
 	}
 
-	// Store args in first num_args locals
-	int i;
+	// Store args in first num_args locals. An indirect call takes its
+	// argument count from the calling script, which can exceed the callee's
+	// locals; the extra arguments are popped and dropped.
+	const int num_locals = frame->num_args + frame->num_vars;
+	int       i;
 	for (i = 0; i < num_args; i++) {
-		const Usecode_value val         = pop();
-		frame->locals[num_args - i - 1] = val;
+		const Usecode_value val  = pop();
+		const int           slot = num_args - i - 1;
+		if (slot < num_locals) {
+			frame->locals[slot] = val;
+		}
 	}
 
 	// save stack pointer
@@ -284,7 +290,7 @@ bool Usecode_internal::call_function(int funcid, int eventid, Game_object* calle
 		cout << "]";
 	}
 	cout << " (";
-	for (i = 0; i < num_args; i++) {
+	for (i = 0; i < std::min(num_args, num_locals); i++) {
 		if (i) {
 			cout << ", ";
 		}
@@ -1177,10 +1183,8 @@ Usecode_value Usecode_internal::remove_party_items(
 		Usecode_value& quantval,    // Quantity to remove.
 		Usecode_value& shapeval,    // Shape.
 		Usecode_value& qualval,     // Quality??
-		Usecode_value& frameval,    // Frame.
-		Usecode_value& flagval      // Flag??
+		Usecode_value& frameval     // Frame.
 ) {
-	ignore_unused_variable_warning(flagval);
 	int                 quantity = quantval.need_int_value();
 	const int           shapenum = shapeval.get_int_value();
 	const int           framenum = frameval.get_int_value();
@@ -1324,13 +1328,12 @@ Usecode_value Usecode_internal::remove_cont_items(
 		Usecode_value& quantval,     // Quantity to add.
 		Usecode_value& shapeval,     // Shape.
 		Usecode_value& qualval,      // Quality.
-		Usecode_value& frameval,     // Frame.
-		Usecode_value& flagval       // Flag??
+		Usecode_value& frameval      // Frame.
 ) {
 	Game_object* obj = get_item(container);
 	if (!obj) {
 		if (container.get_int_value() == -357) {
-			return remove_party_items(quantval, shapeval, qualval, frameval, flagval);
+			return remove_party_items(quantval, shapeval, qualval, frameval);
 		}
 		return Usecode_value(0);
 	}
@@ -1571,7 +1574,7 @@ using UsecodeIntrinsicFn = Usecode_value (Usecode_internal::*)(tcb::span<Usecode
 #	endif
 #endif
 
-#define USECODE_INTRINSIC_PTR(NAME) {&Usecode_internal::UI_##NAME, TO_STRING(NAME)}
+#define USECODE_INTRINSIC_PTR(NAME) {&Usecode_internal::UI_##NAME, TO_STRING(NAME), Usecode_internal::min_args_##NAME}
 
 // Black Gate Intrinsic Function Table
 Usecode_internal::IntrinsicTableEntry Usecode_internal::intrinsics_bg[] = {
@@ -1599,7 +1602,7 @@ Usecode_value Usecode_internal::call_intrinsic(
 	static_assert(std::size(intrinsics_bg) <= std::numeric_limits<uint16>::max());
 	static_assert(std::size(intrinsics_si) <= std::numeric_limits<uint16>::max());
 	static_assert(std::size(intrinsics_sib) <= std::numeric_limits<uint16>::max());
-	std::vector<Usecode_value> parms(std::max(num_parms, 13));    // Get parms.
+	std::vector<Usecode_value> parms(static_cast<size_t>(num_parms));    // Get exactly the supplied arguments.
 	for (int i = 0; i < num_parms; i++) {
 		const Usecode_value val = pop();
 		parms[i]                = val;
@@ -1614,10 +1617,14 @@ Usecode_value Usecode_internal::call_intrinsic(
 	} else {
 		table = intrinsics_bg;
 	}
-	if (static_cast<size_t>(intrinsic) <= table.size()) {
+	if (static_cast<size_t>(intrinsic) < table.size()) {
 		auto&                    table_entry = table[intrinsic];
 		const UsecodeIntrinsicFn func        = table_entry.func;
 		const char*              name        = table_entry.name;
+		if (static_cast<size_t>(num_parms) < table_entry.min_args) {
+			cerr << name << ": Expected at least " << table_entry.min_args << " arguments, got " << num_parms << endl;
+			return no_ret;
+		}
 		return Execute_Intrinsic(func, name, intrinsic, parms);
 	}
 	return no_ret;
@@ -3004,7 +3011,20 @@ int Usecode_internal::call_usecode(
 		int            id,      // Function #.
 		Game_object*   item,    // Item ref.
 		Usecode_events event) {
-	conv->clear_answers();
+	// A nested call (made while an outer run() is active, e.g. from the time
+	// queue while a conversation waits for a sprite effect) works inside the
+	// outer conversation: it must not clear that conversation's answers or
+	// remove its faces. Only a top-level call manages them.
+	const bool nested = frame != nullptr;
+	if (!nested) {
+		conv->clear_answers();
+	}
+
+	// run() leaves this->frame nullptr when it finishes. A nested call (made
+	// while an outer run() waits, e.g. for a click) must not leave the outer
+	// run() with a null frame, so save and restore the interpreter state.
+	Stack_frame*       save_frame  = frame;
+	Game_object_shared save_caller = caller_item;
 
 	int ret;
 	if (call_function(id, event, item, true)) {
@@ -3012,11 +3032,13 @@ int Usecode_internal::call_usecode(
 	} else {
 		ret = -1;    // failed to call the function
 	}
+	frame       = save_frame;
+	caller_item = save_caller;
 
 	set_book(nullptr);
 
 	// Left hanging (BG)?
-	if (conv->get_num_faces_on_screen() > 0) {
+	if (!nested && conv->get_num_faces_on_screen() > 0) {
 		conv->init_faces();       // Remove them.
 		gwin->set_all_dirty();    // Force repaint.
 	}
